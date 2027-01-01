@@ -5,24 +5,24 @@ PHP 8.1+ 64 位，WordPress 6.3+，单站点，MySQL/MariaDB InnoDB；命名空�
 ## 模块与一致性
 
 - 入口 `xtr-drive.php`、`includes/{core,install,settings,http}.php`：注册设置、短代码、资源、AJAX、每小时清理；`XTR_DRIVE_VERSION`、`XTR_DRIVE_FILE` 为全局常量。提供 `Core::table(string $suffix): string`（站点前缀+xtr_drive_+后缀），`Core::admin(): bool`、`Core::requireAdmin(): void`，`Core::locked(callable $fn): mixed`（可重入、站点级 MySQL 咨询锁，非事务），`Core::transaction(callable $fn): mixed`（非嵌套，回滚异常），`Core::storagePath(): string`（常量 XTR_DRIVE_STORAGE 优先，否则选项 xtr_drive_settings 的 storage 字段，空串即未配置），`DriveError::$error` / `$status`。数据库时间均 Unix 秒整数。
-- A：`includes/tree.php` 定义 `Tree`，可自行 require 同目录 `tree-*.php`。负责所有树查询、授权、管理、回收、搜索、同密、限速。任何树写入由 A 用 Core::locked + 必要事务串行，读使用一致快照，异常/孤儿/循环拒绝。彻底删除在事务中先登记垃圾对象再删节点，提交后尝试 `Storage::remove(string $key): void`，失败保留待重试；`Tree::cleanup(): void` 负责过期限速/凭证与垃圾重试。
-- B：`includes/storage.php` 定义 `Storage`、`Uploads`、`Transfer`，可自行 require 同目录 `storage-*.php`。提供 `Storage::root(?string $candidate = null): string`（默认 Core::storagePath；验证已存在可写绝对目录，在实际 DOCUMENT_ROOT、ABSPATH、WP_CONTENT_DIR 外，缺 DOCUMENT_ROOT 要求常量 XTR_DRIVE_WEB_ROOT 指明，防链接绕过、拒绝不安全配置）；`Storage::remove` 可重复调用。`Uploads::cleanup(): void` 清理过期残片。与树变更交接用同一 Core::locked，禁止锁住长时间流式输出。ZIP 先检查完整授权，不跳过无权子树或泄露其信息。
-- C：`assets/drive.js`、`assets/drive.css`（如有拆分先通知主代理）。主入口在前台加载，短代码只输出 `<div class="xtr-drive" data-xtr-drive data-ajax="…admin-ajax.php" data-language="auto|zh|en"></div>` 和 noscript。动态发现挂载点和导航变化，保持主题页面；分享链接使用当前短代码页 URL 的 `xtr_share` 参数，保留其他 WP 参数。所有操作在本页，口令仅本次 POST。提供稳定 data 属性，和 D 约定可测 JS 函数。
-- D：`tests/`、`tools/`，离线单元/集成测试、独立临时 WP 站点测试脚本和说明、发布 ZIP 白名单工具。发布包括入口、includes/、assets/、README.md、LICENSE、docs/architecture.md；不含开发文件。测试文件运行时仅在本仓库隔离新建且 finally 清理，绝不访问现有站点或启动服务。
+- 目录：`includes/tree.php`、`tree-access.php`、`tree-management.php`。所有树写入用 Core::locked 与事务串行，读使用一致快照，异常、孤儿、循环均拒绝。彻底删除在事务中先登记垃圾对象再删节点，提交后尝试 `Storage::remove(string $key): void`，失败保留待重试；`Tree::cleanup(): void` 负责过期限速、凭证与垃圾重试。
+- 传输：`includes/storage.php`、`storage-*.php` 提供 Storage、Uploads、Transfer、ZipStream。`Storage::root(?string $candidate = null): string` 验证已存在可写绝对目录，与 DOCUMENT_ROOT、ABSPATH、WP_CONTENT_DIR 互不包含，缺 DOCUMENT_ROOT 时要求 XTR_DRIVE_WEB_ROOT。`Storage::remove` 可重复调用。`Uploads::cleanup(): void` 清理过期残片。与树变更交接用同一 Core::locked，长时间校验与流式输出不持有站点锁。ZIP 先检查完整授权，不跳过无权子树或泄露其信息。
+- 界面：`assets/drive.js`、`assets/drive.css` 在前台加载，短代码只输出 `<div class="xtr-drive" data-xtr-drive data-ajax="…admin-ajax.php" data-language="auto|zh|en"></div>` 和 noscript。动态发现挂载点和导航变化，保持主题页面；分享链接使用当前短代码页 URL 的 `xtr_share` 参数，保留其他 WP 参数。所有操作在本页，口令仅本次 POST。
+- 验收：`tests/`、`tools/` 包括离线测试、临时 WP 站点测试脚本和白名单打包工具。发布包括入口、includes/、assets/、README.md、LICENSE、docs/architecture.md，不含开发文件。
 
 ## 存储
 
-主入口建表。所有 id 和时间/字节/计数为 BIGINT UNSIGNED 非空默认 0，字符串非空默认空（name 除外）。全局虚拟根 id=0，不入表。
+主入口建表。节点编号、时间、字节数、计数使用 BIGINT UNSIGNED，上传 ID、分享 ID 和对象键为随机十六进制字符串。全局虚拟根 id=0，不入表。
 
-- `nodes`：id 自增主键，parent_id，type varchar(8) = folder/file，name varchar(255)，share_id char(32) 随机 hex 唯一，password_hash varchar(255)，auth_version 默认 1，trash_at，trash_root_id，created_at，updated_at，storage_key char(64)，size_bytes，mime_type varchar(127)，sha256 char(64)，download_count。索引 (parent_id,trash_root_id)、trash_root_id。A 在锁内检查活动同名冲突。仅存安全口令哈希；可按站点密钥加固的慢 KDF 判断同密，不另存明文或裸快哈希。
+- `nodes`：id 自增主键，parent_id，type varchar(8) = folder/file，name varchar(255)，share_id char(32) 随机 hex 唯一，password_hash varchar(255)，auth_version 默认 1，trash_at，trash_root_id，created_at，updated_at，storage_key char(64)，size_bytes，mime_type varchar(127)，sha256 char(64)，download_count。索引 (parent_id,trash_root_id)、trash_root_id。在锁内检查活动同名冲突。PBKDF2-SHA256 使用站点 auth 密钥派生的盐和 600000 次迭代，同密比较只在已授权的当前祖先链内生效，不向兄弟分支发放凭证。
 - `grants`：token_hash char(64)，node_id，scope_hash char(64)，expires_at，主键 (token_hash,node_id)；`limits`：bucket char(64) 主键、attempts、expires_at；`garbage`：storage_key char(64) 主键、created_at。凭证短时 HttpOnly SameSite，绑定授权范围和版本，变化后重新判断。
-- `uploads`：id char(64) 主键、user_id、parent_id、name varchar(255)、size_bytes、fingerprint char(64)、chunk_size、received、created_at、expires_at，索引 (user_id,parent_id,fingerprint) 和 expires_at。B 可在私有目录内另存分片清单。需要其他列先通知主代理。
+- `uploads`：id char(64) 主键、user_id、parent_id、name varchar(255)、size_bytes、fingerprint char(64)、chunk_size、received、created_at、expires_at，索引 (user_id,parent_id,fingerprint) 和 expires_at。分片保存在私有目录内的随机名 .part 文件，完整校验后重命名为新随机名 .blob，再挂入树。
 
 ## PHP 协作
 
-- `Tree::handle(string $op, array $data): array`、`Uploads::handle(string $op, array $data, array $files): array`，与下述 HTTP 操作同名。管理操作由入口鉴权+nonce，A/B 内部也要 requireAdmin。入口不会转发任意方法名。
-- `Tree::folder(int $id): void` 校验管理员上传父目录（可为 0）；`Tree::createFile(int $parent, string $name, string $key, int $size, string $mime, string $sha256): array` 创建并返回公开 DTO；`Tree::name(string $value): string` 校验单段名（禁止路径、控制符、点段等），B 上传初始化时用。`Tree::file(int $id): array` 校验完整授权返回原始 nodes 关联行；`Tree::archive(array $ids): array` 整包鉴权，返回去重的原始行列表，每行加 path（相对路径含自身，无首尾 /，含空目录），锁定抛 locked，不泄露子项。`Tree::countDownloads(array $ids): void` 原子递增去重文件。
-- `Transfer::preview(string $mime): string` 返回 image/audio/video/pdf 或空串，由 A 生成 DTO 时用；`Transfer::file(int $id, bool $preview): void`、`Transfer::zip(array $ids): void` 流式输出，入口随后 exit。B 以真实类型+安全白名单决定预览，附件强制下载，nosniff。入口先发私有 no-store 响应头。
+- `Tree::handle(string $op, array $data): array`、`Uploads::handle(string $op, array $data, array $files): array`，与下述 HTTP 操作同名。管理操作由入口鉴权+nonce，模块内部也调用 requireAdmin。入口不会转发任意方法名。
+- `Tree::folder(int $id): void` 校验管理员上传父目录（可为 0）；`Tree::createFile(int $parent, string $name, string $key, int $size, string $mime, string $sha256): array` 创建并返回公开 DTO；`Tree::name(string $value): string` 校验单段名（禁止路径、控制符、点段等），上传初始化时用。`Tree::file(int $id): array` 校验完整授权返回原始 nodes 关联行；`Tree::archive(array $ids): array` 整包鉴权，返回去重的原始行列表，每行加 path（相对路径含自身，无首尾 /，含空目录），锁定抛 locked，不泄露子项。`Tree::countDownloads(array $ids): void` 原子递增去重文件。
+- `Transfer::preview(string $mime, ?string $name = null): string` 返回 image/audio/video/pdf 或空串，生成 DTO 时传入名称；`Transfer::file(int $id, bool $preview): void`、`Transfer::zip(array $ids): void` 流式输出，入口随后 exit。以真实类型和扩展名白名单决定预览，附件强制下载，nosniff。入口先发私有 no-store 响应头。
 
 ## 浏览器协议
 

@@ -1,0 +1,13 @@
+/dist/
+/tools/.xtr-drive-*.zip
+/tests/.fixture-*/
+/node_modules/
+/vendor/
+*.log
+*.tmp
+*.part
+*.blob
+.DS_Store
+.env
+.env.*
+wp-config.php
