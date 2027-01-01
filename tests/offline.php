@@ -15,7 +15,32 @@ function current_user_can(string $capability): bool
 
 function get_current_user_id(): int
 {
-    return $GLOBALS['admin'] ? 7 : 0;
+    return $GLOBALS['admin'] ? 7 : ($GLOBALS['userId'] ?? 0);
+}
+
+function is_user_logged_in(): bool
+{
+    return get_current_user_id() !== 0;
+}
+
+function is_ssl(): bool
+{
+    return true;
+}
+
+function wp_salt(string $scheme): string
+{
+    return 'fixture-' . $scheme;
+}
+
+function sanitize_text_field(string $text): string
+{
+    return trim(strip_tags($text));
+}
+
+function add_settings_error(string $setting, string $code, string $message): void
+{
+    $GLOBALS['settingsErrors'][] = $code;
 }
 
 function is_uploaded_file(string $file): bool
@@ -83,18 +108,27 @@ $wpdb = new class {
     public int $insert_id = 0;
     public ?array $upload = null;
     public ?array $node = null;
+    public array $captcha = [];
+    private string $captchaKey = '';
+    public int $attempts = 1;
     public array $queries = [];
     public bool $busy = false;
     public bool $failCommit = false;
 
     public function prepare(string $sql, mixed ...$values): string
     {
+        if (str_contains($sql, Core::table('captcha')) && str_contains($sql, 'token_hash')) {
+            $this->captchaKey = $values[0];
+        }
         return $sql;
     }
 
     public function get_var(string $sql): int
     {
         $this->queries[] = $sql;
+        if (str_contains($sql, 'SELECT attempts FROM ' . Core::table('limits'))) {
+            return $this->attempts;
+        }
         return $this->busy ? 0 : 1;
     }
 
@@ -106,6 +140,9 @@ $wpdb = new class {
 
     public function get_row(string $sql, string $format): ?array
     {
+        if (str_contains($sql, Core::table('captcha'))) {
+            return $this->captcha[$this->captchaKey] ?? null;
+        }
         return $this->upload;
     }
 
@@ -116,6 +153,10 @@ $wpdb = new class {
 
     public function insert(string $table, array $data): int
     {
+        if ($table === Core::table('captcha')) {
+            $this->captcha[$data['token_hash']] = $data;
+            return 1;
+        }
         if ($table === Core::table('uploads') && !$this->upload) {
             $this->upload = $data;
             return 1;
@@ -133,6 +174,14 @@ $wpdb = new class {
 
     public function update(string $table, array $values, array $where): int
     {
+        if ($table === Core::table('captcha')) {
+            $key = $where['token_hash'];
+            if (!isset($this->captcha[$key]) || array_diff_assoc($where, $this->captcha[$key])) {
+                return 0;
+            }
+            $this->captcha[$key] = $values + $this->captcha[$key];
+            return 1;
+        }
         if ($table !== Core::table('uploads') || !$this->upload || array_diff_assoc($where, $this->upload)) {
             return 0;
         }
@@ -142,6 +191,14 @@ $wpdb = new class {
 
     public function delete(string $table, array $where): int
     {
+        if ($table === Core::table('captcha')) {
+            $key = $where['token_hash'];
+            if (!isset($this->captcha[$key]) || array_diff_assoc($where, $this->captcha[$key])) {
+                return 0;
+            }
+            unset($this->captcha[$key]);
+            return 1;
+        }
         if ($table !== Core::table('uploads') || !$this->upload || array_diff_assoc($where, $this->upload)) {
             return 0;
         }
@@ -158,10 +215,11 @@ define('ABSPATH', $sandbox . '/wordpress/');
 define('WP_CONTENT_DIR', $sandbox . '/content');
 define('DB_NAME', 'fixture');
 define('ARRAY_A', 'ARRAY_A');
-define('XTR_DRIVE_VERSION', '1.0.0');
+define('XTR_DRIVE_VERSION', '1.1.0');
 $_SERVER['DOCUMENT_ROOT'] = $sandbox . '/public';
+$_SERVER['REMOTE_ADDR'] = '192.0.2.1';
 
-foreach (['core', 'install', 'http', 'storage', 'tree'] as $module) {
+foreach (['core', 'install', 'http', 'storage', 'tree', 'settings', 'captcha'] as $module) {
     require dirname(__DIR__) . "/includes/$module.php";
 }
 
@@ -185,11 +243,18 @@ $wpdb->failCommit = false;
 
 $boot = Http::dispatch(['op' => 'boot']);
 check(!$boot['admin'] && !$boot['storageReady'] && $boot['storageError'] === '', '访客不应获知存储故障细节');
+check($boot['captchaRequired'] === true, '新装默认要求游客验证');
+check(Settings::links(['existing']) === ['existing'], '访客没有插件设置入口');
+$userId = 8;
+$member = Http::dispatch(['op' => 'boot']);
+check(!$member['admin'] && !$member['captchaRequired'], '普通登录用户只读且免验证码');
+rejects('forbidden', fn() => Http::dispatch(['op' => 'mkdir', 'name' => 'test', 'nonce' => $member['nonce']]));
+$userId = 0;
 check($boot['chunkSize'] === 1048576 && $boot['maxSize'] === 4294967296, '分片与上限须完全匹配客户端协议');
 $request = ['nonce' => $boot['nonce']];
 $management = ['trash', 'mkdir', 'rename', 'move', 'password', 'delete', 'restore', 'purge'];
 $uploads = ['upload_init', 'upload_chunk', 'upload_status', 'upload_complete', 'upload_cancel'];
-foreach (array_merge(['browse', 'unlock'], $management, $uploads) as $operation) {
+foreach (array_merge(['browse', 'unlock', 'captcha', 'captcha_verify'], $management, $uploads) as $operation) {
     rejects('nonce', fn() => Http::dispatch(['op' => $operation]));
 }
 foreach ($management as $operation) {
@@ -206,6 +271,8 @@ rejects('bad_request', fn() => Http::dispatch($request + ['op' => 'browse', 'id'
 rejects('bad_request', fn() => Http::dispatch($request + ['op' => 'cleanup']));
 $boot = Http::dispatch(['op' => 'boot']);
 check($boot['admin'] && $boot['storageError'] === 'storage_unset', '管理员能看到存储配置错误');
+check(!$boot['captchaRequired'], '管理员免验证码');
+check(str_contains(implode('', Settings::links([])), '/wp-admin/plugins.php?page=xtr-drive'), '设置链接位于插件菜单');
 foreach (['zh' => 'zh', 'en' => 'en', 'other' => 'auto'] as $language => $expected) {
     $options[Core::OPTION]['language'] = $language;
     $markup = Http::shortcode();
@@ -213,6 +280,37 @@ foreach (['zh' => 'zh', 'en' => 'en', 'other' => 'auto'] as $language => $expect
         && str_contains($markup, 'data-language="' . $expected . '"'), '短代码挂载点与语言');
     check(!str_contains($markup, $boot['nonce']) && !str_contains($markup, 'storage_unset'), '短代码不携带会话数据');
 }
+$options[Core::OPTION] = ['storage' => '/legacy-private', 'language' => 'en'];
+check(Core::captchaEnabled() && Core::title('zh') === 'XTR Drive' && Core::title('en') === 'XTR Drive',
+    '旧设置缺少新字段时保持安全默认值');
+$settings = Settings::sanitize([
+    'title_zh' => '  <b>照片</b> & "文档"  ', 'title_en' => ' ', 'captcha' => '0',
+]);
+check($settings['language'] === 'en' && $settings['storage'] === '/legacy-private', '保存新设置不会重置语言或存储');
+$options[Core::OPTION] = $settings;
+check(Core::title('zh') === '照片 & "文档"' && Core::title('en') === 'XTR Drive', '纯文本标题与独立回退');
+$markup = Http::shortcode();
+check(str_contains($markup, 'data-title-zh="照片 &amp; &quot;文档&quot;"') && str_contains($markup, 'data-title-en="XTR Drive"'),
+    '挂载点安全转义标题属性');
+$admin = false;
+check(!Http::dispatch(['op' => 'boot'])['captchaRequired'], '管理员显式关闭后游客免验证码');
+foreach ([false, 0, null, 'off', '', ['0']] as $badValue) {
+    $options[Core::OPTION]['captcha'] = $badValue;
+    check(Core::captchaEnabled(), '畸形配置不能静默关闭验证码');
+}
+$options[Core::OPTION] = ['language' => 'zh', 'captcha' => '1'];
+$attempt = Settings::sanitize(['title_en' => 'Changed', 'captcha' => '0']);
+check($attempt === $options[Core::OPTION], '非管理员无法改标题或关闭验证');
+$admin = true;
+check(Settings::sanitize(['captcha' => ['0']])['captcha'] === '1', '伪造设置表单不能关闭验证');
+foreach (['', '0', '01', '-1', '1,2', '1,'] as $invalid) {
+    rejects('bad_request', fn() => Http::dispatch($request + ['op' => 'captcha', 'scope' => 'download', 'ids' => $invalid]));
+}
+rejects('bad_request', fn() => Http::dispatch($request + ['op' => 'captcha', 'scope' => 'unknown', 'ids' => '1']));
+rejects('bad_request', fn() => Http::dispatch($request + ['op' => 'captcha_verify', 'answer' => []]));
+rejects('too_large', fn() => Http::dispatch($request + [
+    'op' => 'captcha', 'scope' => 'zip', 'ids' => implode(',', range(1, 201)),
+]));
 foreach (['', '.', '..', 'test/title', 'test\\title', "title\0", "bad\nname"] as $name) {
     rejects('bad_name', fn() => Tree::name($name));
 }
@@ -280,6 +378,8 @@ try {
         rejects('storage_unsafe', fn() => Storage::root("$sandbox/link"));
     }
     check(Storage::root() === realpath($private), '允许前缀相似但不重叠的私有目录');
+    $invalidPath = Settings::sanitize(['storage' => $_SERVER['DOCUMENT_ROOT']]);
+    check($invalidPath['storage'] === $private && $settingsErrors === ['storage_unsafe'], '不安全路径提示错误并保留原路径');
     $_SERVER['DOCUMENT_ROOT'] = '';
     rejects('storage_web_root', fn() => Storage::root());
     define('XTR_DRIVE_WEB_ROOT', $sandbox . '/public');
@@ -378,6 +478,11 @@ try {
     Storage::remove($key);
     Storage::remove($key);
     check(!file_exists(Storage::path($key)), '重复删除幂等');
+    define('XTR_DRIVE_STORAGE', $private);
+    $options[Core::OPTION]['storage'] = '/legacy-private';
+    $constantPath = Settings::sanitize(['storage' => '/ignored', 'captcha' => '0', 'title_en' => 'My Files']);
+    check(Core::storagePath() === $private && $constantPath['storage'] === '/legacy-private'
+        && $constantPath['captcha'] === '0' && $constantPath['title_en'] === 'My Files', '常量锁定路径时仍可编辑其他设置');
 } finally {
     $children = new \RecursiveDirectoryIterator($sandbox, \FilesystemIterator::SKIP_DOTS);
     foreach (new \RecursiveIteratorIterator($children, \RecursiveIteratorIterator::CHILD_FIRST) as $child) {

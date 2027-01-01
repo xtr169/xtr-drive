@@ -32,9 +32,11 @@ final class Http
     public static function shortcode(): string
     {
         return sprintf(
-            '<div class="xtr-drive" data-xtr-drive data-ajax="%s" data-language="%s"></div><noscript>%s</noscript>',
+            '<div class="xtr-drive" data-xtr-drive data-ajax="%s" data-language="%s" data-title-zh="%s" data-title-en="%s"></div><noscript>%s</noscript>',
             esc_url(admin_url('admin-ajax.php')),
             esc_attr(Core::language()),
+            esc_attr(Core::title('zh')),
+            esc_attr(Core::title('en')),
             esc_html('请启用 JavaScript 使用 XTR Drive。 / Enable JavaScript to use XTR Drive.')
         );
     }
@@ -69,7 +71,11 @@ final class Http
                 if (!in_array($method, ['GET', 'HEAD'], true)) {
                     throw new DriveError('bad_request', 405);
                 }
-                Transfer::file(self::positiveId($_GET['id'] ?? ''), ($_GET['preview'] ?? '') === '1');
+                Transfer::file(
+                    self::positiveId($_GET['id'] ?? ''),
+                    ($_GET['preview'] ?? '') === '1',
+                    self::ticket($_GET)
+                );
                 exit;
             }
             if ($method !== 'POST') {
@@ -78,7 +84,7 @@ final class Http
             $data = wp_unslash($_POST);
             if ($action === 'xtr_drive_zip') {
                 self::nonce($data);
-                Transfer::zip(self::selection($data['ids'] ?? ''));
+                Transfer::zip(self::selection($data['ids'] ?? ''), self::ticket($data));
                 exit;
             }
             $result = self::dispatch($data, $_FILES);
@@ -112,6 +118,7 @@ final class Http
             return [
                 'nonce' => wp_create_nonce('xtr_drive'),
                 'admin' => Core::admin(),
+                'captchaRequired' => Captcha::required(),
                 'storageReady' => $error === '',
                 'storageError' => Core::admin() ? $error : '',
                 'chunkSize' => Uploads::CHUNK_SIZE,
@@ -123,6 +130,17 @@ final class Http
             if (!is_string($field)) {
                 throw new DriveError('bad_request');
             }
+        }
+        if ($op === 'captcha' || $op === 'captcha_verify') {
+            $scope = $data['scope'] ?? '';
+            $ids = match ($scope) {
+                'download', 'preview' => [self::positiveId($data['ids'] ?? '')],
+                'zip' => self::selection($data['ids'] ?? ''),
+                default => throw new DriveError('bad_request'),
+            };
+            return $op === 'captcha'
+                ? Captcha::issue($scope, $ids, $data['previous'] ?? '')
+                : Captcha::verify($scope, $ids, $data['challenge'] ?? '', $data['answer'] ?? '');
         }
         if (in_array($op, self::PUBLIC_OPS, true)) {
             return Tree::handle($op, $data);
@@ -144,6 +162,15 @@ final class Http
         if (!is_string($nonce) || !wp_verify_nonce($nonce, 'xtr_drive')) {
             throw new DriveError('nonce', 403);
         }
+    }
+
+    private static function ticket(array $data): string
+    {
+        $ticket = $data['ticket'] ?? '';
+        if (!is_string($ticket)) {
+            throw new DriveError('bad_request');
+        }
+        return $ticket;
     }
 
     private static function positiveId(mixed $value): int

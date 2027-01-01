@@ -34,12 +34,12 @@ $chunk($session, 0, $first);
 $chunk($session, strlen($first), $tail);
 $node = Http::dispatch($request + ['op' => 'upload_complete', 'upload' => $session])['node'];
 check($node['size'] === $length && $wpdb->node['sha256'] === $digest['sha256'], '合并后大小与校验值');
-$fetch = static function (string $method, string $range = '') use ($node): string {
+$fetch = static function (string $method, string $range = '', string $ticket = '', bool $preview = false) use ($node): string {
     $_SERVER['REQUEST_METHOD'] = $method;
     $_SERVER['HTTP_RANGE'] = $range;
     ob_start();
     try {
-        Transfer::file($node['id'], false);
+        Transfer::file($node['id'], $preview, $ticket);
         return ob_get_contents();
     } finally {
         ob_end_clean();
@@ -49,4 +49,5 @@ check($fetch('HEAD') === '', 'HEAD 不发送文件体');
 check($fetch('GET', 'bytes=-4') === $tail && http_response_code() === 206, 'Range 实际响应');
 check($fetch('GET') === $first . $tail, '完整下载内容');
 check(count(preg_grep('/SET download_count/', $wpdb->queries)) === 1, 'HEAD 与后续范围请求不计下载');
+require __DIR__ . '/captcha-flow.php';
 Storage::remove($wpdb->node['storage_key']);

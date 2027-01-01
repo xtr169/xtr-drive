@@ -14,10 +14,15 @@
         return Number(amount.toFixed(2)) + ' ' + units[unit];
     }
 
+    function driveTitle(dataset, locale) {
+        return (locale === 'zh' ? dataset.titleZh : dataset.titleEn)?.trim() || 'XTR Drive';
+    }
+
     function shareUrl(url, share) {
         const direct = new URL(url);
         direct.hash = '';
-        for (const key of ['_wpnonce', '_wp_http_referer', 'preview_nonce', 'password', 'post_password']) {
+        for (const key of ['_wpnonce', '_wp_http_referer', 'preview_nonce', 'password', 'post_password',
+            'nonce', 'ticket', 'challenge', 'previous', 'answer']) {
             direct.searchParams.delete(key);
         }
         if (share) direct.searchParams.set('xtr_share', share);
@@ -25,12 +30,70 @@
         return direct.href;
     }
 
-    function fileUrl(endpoint, id, preview = false) {
+    function fileUrl(endpoint, id, preview = false, ticket = '') {
         const stream = new URL(endpoint);
         stream.searchParams.set('action', 'xtr_drive_file');
         stream.searchParams.set('id', id);
         if (preview) stream.searchParams.set('preview', '1');
+        else stream.searchParams.delete('preview');
+        if (ticket) stream.searchParams.set('ticket', ticket);
+        else stream.searchParams.delete('ticket');
         return stream.href;
+    }
+
+    function transferTarget(scope, ids) {
+        return { scope, ids: [...new Set(ids)].sort((a, b) => a - b).join(',') };
+    }
+
+    // Each click owns one gate; a response can only start that particular transfer once.
+    function transferGate(required, target, request, start) {
+        if (required === false) {
+            start('');
+            return null;
+        }
+        let active = true;
+        let pending = false;
+        let challenge = '';
+        return {
+            cancel() {
+                active = false;
+                challenge = '';
+            },
+            async refresh() {
+                if (!active || pending) return;
+                pending = true;
+                const fields = { ...target };
+                if (challenge) fields.previous = challenge;
+                challenge = '';
+                try {
+                    const result = await request('captcha', fields);
+                    if (!active) return;
+                    if (typeof result?.challenge !== 'string' || !result.challenge ||
+                        typeof result.image !== 'string' || !result.image.startsWith('data:image/png;base64,')) {
+                        throw new Error('captcha_unavailable');
+                    }
+                    challenge = result.challenge;
+                    return result.image;
+                } finally {
+                    pending = false;
+                }
+            },
+            async verify(answer) {
+                if (!active || pending || !challenge) return;
+                pending = true;
+                const fields = { ...target, challenge, answer };
+                challenge = '';
+                try {
+                    const result = await request('captcha_verify', fields);
+                    if (!active) return;
+                    if (typeof result?.ticket !== 'string' || !result.ticket) throw new Error('captcha_unavailable');
+                    active = false;
+                    start(result.ticket);
+                } finally {
+                    pending = false;
+                }
+            }
+        };
     }
 
     function hex(bytes) {
@@ -109,7 +172,8 @@
     }
 
     if (typeof module !== 'undefined' && module.exports) {
-        module.exports = { fingerprint, shareUrl, formatBytes, fileUrl, sha256, chunkSize };
+        module.exports = { fingerprint, shareUrl, formatBytes, fileUrl, sha256, chunkSize,
+            driveTitle, transferTarget, transferGate };
     }
     if (typeof document === 'undefined') return;
 
@@ -170,6 +234,15 @@
         share: ['复制分享链接', 'Copy share link'],
         copied: ['已复制分享链接', 'Link copied'],
         copyHint: ['请选择并手动复制以下链接。', 'Select and copy this link manually.'],
+        captcha: ['图片验证', 'Image verification'],
+        captchaImage: ['验证码图片', 'Verification image'],
+        captchaRefresh: ['换一张', 'New image'],
+        captchaCode: ['验证码', 'Verification code'],
+        captchaHint: ['请输入图中的 4 位字母和数字，不区分大小写。', 'Enter the 4 characters in the image. Uppercase or lowercase is fine.'],
+        captcha_required: ['此操作需要重新验证，请再次点击。', 'Verification required. Please start this action again.'],
+        captcha_invalid: ['验证码错误或已过期，请输入新图中的字符。', 'Incorrect or expired code. Enter the code from the new image.'],
+        captcha_cookie: ['请允许本站使用 Cookie，然后换一张验证码重试。', 'Allow cookies for this site, then request a new image.'],
+        captcha_unavailable: ['验证码不可用，请换一张或稍后重试。', 'Verification unavailable. Request a new image or try again later.'],
         download: ['下载', 'Download'],
         requested: ['已请求下载，请留意浏览器下载提示。', 'Download requested. Check your browser’s downloads.'],
         preview: ['预览', 'Preview'],
@@ -347,7 +420,6 @@
             });
             this.shell = element('section', 'xd-shell', this.header, this.banner, this.queue,
                 this.notice, this.body, this.modal);
-            this.shell.setAttribute('aria-label', 'XTR Drive');
             root.replaceChildren(this.shell);
             this.bindDrop();
             this.start();
@@ -395,6 +467,7 @@
             this.controller.abort();
             clearTimeout(this.timer);
             this.sequence++;
+            this.captchaDialog?.close();
             if (this.modal.open) this.modal.close();
             this.root.replaceChildren();
             this.jobs = [];
@@ -421,7 +494,9 @@
         }
 
         renderHeader() {
+            const title = driveTitle(this.root.dataset, this.locale);
             this.shell.lang = this.locale === 'zh' ? 'zh-CN' : 'en';
+            this.shell.setAttribute('aria-label', title);
             const languageButton = button('language', this.locale === 'zh' ? 'EN' : '中文', null, () => {
                 this.locale = this.locale === 'zh' ? 'en' : 'zh';
                 try { localStorage.setItem('xtr-drive.language', this.locale); } catch {}
@@ -439,7 +514,7 @@
             const switcher = button(trash ? 'root' : 'trash', this.text(trash ? 'root' : 'trash'),
                 trash ? 'root' : 'trash', () => this.open(0, !trash), 'xd-switch');
             this.header.replaceChildren(
-                element('div', 'xd-brand', element('span', 'xd-logo', icon('drive')), 'XTR Drive'),
+                element('div', 'xd-brand', element('span', 'xd-logo', icon('drive')), element('bdi', '', title)),
                 element('div', 'xd-tools', this.session?.admin && switcher, refresh, languageButton)
             );
             if (this.session && !this.session.storageReady) {
@@ -782,10 +857,116 @@
             }
         }
 
+        transferAccess(scope, ids, start) {
+            if (this.captchaDialog?.open || this.controller.signal.aborted) return;
+            // Keep the original preview mounted while a separate download is verified.
+            const dialog = element('dialog', 'xd-dialog xd-captcha');
+            const current = () => dialog.open && dialog.isConnected && !this.controller.signal.aborted;
+            const target = transferTarget(scope, ids);
+            const gate = transferGate(this.session.captchaRequired, target, this.request.bind(this), ticket => {
+                if (ticket) {
+                    if (!current()) return;
+                    dialog.close();
+                }
+                start(ticket, target);
+            });
+            if (!gate) return;
+
+            const dismiss = () => dialog.close();
+            const code = input('text', 'answer', this.text('captchaCode'));
+            code.required = true;
+            code.maxLength = 4;
+            code.pattern = '[a-zA-Z0-9]{4}';
+            code.autocapitalize = 'characters';
+            code.spellcheck = false;
+            const picture = element('span', 'xd-captcha-picture');
+            const refresh = button('captcha-refresh', this.text('captchaRefresh'), 'refresh',
+                event => {
+                    event.stopPropagation();
+                    load();
+                }, 'xd-captcha-refresh');
+            refresh.prepend(picture);
+            const submit = button('captcha-verify', this.text(scope), scope === 'preview' ? null : 'download',
+                null, 'xd-primary');
+            submit.type = 'submit';
+            const error = element('div', 'xd-error');
+            error.setAttribute('role', 'alert');
+            const form = element('form', 'xd-stack', refresh,
+                element('label', 'xd-label', this.text('captchaHint'), code), error,
+                element('div', 'xd-form-actions', button('cancel', this.text('cancel'), null, dismiss), submit));
+            form.method = 'post';
+            form.autocomplete = 'off';
+            form.dataset.xtrCaptcha = scope;
+            const busy = () => {
+                code.value = '';
+                code.disabled = submit.disabled = refresh.disabled = true;
+                picture.replaceChildren(element('span', 'xd-spinner'));
+                form.setAttribute('aria-busy', 'true');
+            };
+            const failed = reason => {
+                if (!current()) return;
+                form.removeAttribute('aria-busy');
+                error.textContent = this.text(reason);
+                picture.replaceChildren(icon('warning'));
+                refresh.disabled = false;
+                refresh.focus();
+            };
+            const load = async (message = '') => {
+                busy();
+                error.textContent = message;
+                try {
+                    const source = await gate.refresh();
+                    if (!current() || !source) return;
+                    const image = element('img');
+                    image.alt = this.text('captchaImage');
+                    image.draggable = false;
+                    image.src = source;
+                    await image.decode();
+                    if (!current()) return;
+                    picture.replaceChildren(image);
+                    form.removeAttribute('aria-busy');
+                    code.disabled = submit.disabled = refresh.disabled = false;
+                    code.focus();
+                } catch (failure) {
+                    failed(failure.name === 'EncodingError' ? 'captcha_unavailable' : failure.message);
+                }
+            };
+            form.addEventListener('submit', async event => {
+                event.preventDefault();
+                if (submit.disabled || !current()) return;
+                const request = gate.verify(code.value);
+                busy();
+                error.replaceChildren();
+                try {
+                    await request;
+                } catch (failure) {
+                    if (!current()) return;
+                    if (failure.message === 'captcha_invalid') load(this.text('captcha_invalid'));
+                    else failed(failure.message);
+                }
+            });
+            dialog.addEventListener('close', () => {
+                gate.cancel();
+                dialog.remove();
+                if (this.captchaDialog === dialog) this.captchaDialog = null;
+            }, { once: true });
+            dialog.setAttribute('aria-label', this.text('captcha'));
+            dialog.append(element('div', 'xd-dialog-header', element('strong', '', this.text('captcha')),
+                button('close', this.text('close'), 'close', dismiss, '', true)), form);
+            this.captchaDialog = dialog;
+            this.shell.append(dialog);
+            dialog.showModal();
+            load();
+        }
+
         preview(item) {
             const types = { image: 'img', audio: 'audio', video: 'video', pdf: 'iframe' };
             if (!Object.hasOwn(types, item.preview)) return;
-            const media = element(types[item.preview], 'xd-media');
+            this.transferAccess('preview', [item.id], ticket => this.showPreview(item, types[item.preview], ticket));
+        }
+
+        showPreview(item, tag, ticket) {
+            const media = element(tag, 'xd-media');
             const error = element('div', 'xd-error');
             media.title = item.name;
             media.referrerPolicy = 'no-referrer';
@@ -795,7 +976,7 @@
                 media.preload = 'metadata';
             }
             media.addEventListener('error', () => { error.textContent = this.text('previewError'); });
-            media.src = fileUrl(this.endpoint, item.id, true);
+            media.src = fileUrl(this.endpoint, item.id, true, ticket);
             this.show(item.name, element('div', 'xd-stack', media, error,
                 button('download', this.text('download'), 'download', () => this.download(item), 'xd-primary')), true);
         }
@@ -823,17 +1004,24 @@
 
         download(item) {
             if (item.type === 'folder') return this.archive([item.id]);
-            this.downloadTarget().src = fileUrl(this.endpoint, item.id);
-            this.notify(this.text('requested'));
+            this.transferAccess('download', [item.id], ticket => {
+                this.downloadTarget().src = fileUrl(this.endpoint, item.id, false, ticket);
+                this.notify(this.text('requested'));
+            });
         }
 
         archive(ids) {
+            this.transferAccess('zip', ids, (ticket, target) => this.downloadZip(target.ids, ticket));
+        }
+
+        downloadZip(ids, ticket) {
             const form = element('form');
             form.hidden = true;
             form.method = 'post';
             form.target = this.downloadTarget().name;
             form.action = this.endpoint.href;
-            const fields = { action: 'xtr_drive_zip', nonce: this.session.nonce, ids: ids.join(',') };
+            const fields = { action: 'xtr_drive_zip', nonce: this.session.nonce, ids };
+            if (ticket) fields.ticket = ticket;
             for (const [name, value] of Object.entries(fields)) {
                 const hidden = element('input');
                 hidden.type = 'hidden';

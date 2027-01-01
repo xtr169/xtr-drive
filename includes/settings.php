@@ -6,6 +6,8 @@ defined('ABSPATH') || exit;
 
 final class Settings
 {
+    private const TITLES = ['title_zh' => '网盘中文标题', 'title_en' => '网盘英文标题'];
+
     private const MESSAGES = [
         'storage_unset' => '尚未设置存储目录。先在 Web 根目录之外创建专用目录，再填写绝对路径。',
         'storage_missing' => '找不到存储目录。请先创建目录，并检查真实路径与 PHP open_basedir 配置。',
@@ -16,7 +18,16 @@ final class Settings
 
     public static function menu(): void
     {
-        add_options_page('XTR Drive', 'XTR Drive', 'manage_options', 'xtr-drive', [self::class, 'page']);
+        add_plugins_page('XTR Drive', 'XTR Drive', 'manage_options', 'xtr-drive', [self::class, 'page']);
+    }
+
+    public static function links(array $links): array
+    {
+        if (Core::admin()) {
+            $url = esc_url(admin_url('plugins.php?page=xtr-drive'));
+            $links = ['settings' => '<a href="' . $url . '">设置</a>'] + $links;
+        }
+        return $links;
     }
 
     public static function register(): void
@@ -33,15 +44,33 @@ final class Settings
         return self::MESSAGES[$error] ?? '存储目录不可用，请检查路径、权限和 PHP 配置。';
     }
 
-    public static function sanitize(mixed $input): array
+    private static function values(): array
     {
         $current = get_option(Core::OPTION, []);
         $result = [
             'language' => Core::language(),
-            'storage' => (string) ($current['storage'] ?? ''),
+            'captcha' => Core::captchaEnabled() ? '1' : '0',
         ];
+        foreach (['storage', ...array_keys(self::TITLES)] as $key) {
+            $result[$key] = is_string($current[$key] ?? null) ? $current[$key] : '';
+        }
+        return $result;
+    }
+
+    public static function sanitize(mixed $input): array
+    {
         if (!Core::admin() || !is_array($input)) {
-            return $result;
+            $current = get_option(Core::OPTION, []);
+            return is_array($current) ? $current : [];
+        }
+        $result = self::values();
+        foreach (array_keys(self::TITLES) as $key) {
+            if (is_string($input[$key] ?? null)) {
+                $result[$key] = sanitize_text_field($input[$key]);
+            }
+        }
+        if (in_array($input['captcha'] ?? null, ['0', '1'], true)) {
+            $result['captcha'] = $input['captcha'];
         }
         if (in_array($input['language'] ?? '', ['zh', 'en', 'auto'], true)) {
             $result['language'] = $input['language'];
@@ -66,14 +95,16 @@ final class Settings
         }
         $error = Core::storageError();
         $locked = defined('XTR_DRIVE_STORAGE');
+        $current = self::values();
         $postLimit = wp_convert_hr_to_bytes(ini_get('post_max_size'));
         $languages = ['auto' => '跟随浏览器', 'zh' => '简体中文', 'en' => 'English'];
         ?>
         <div class="wrap">
             <h1>XTR Drive</h1>
+            <?php settings_errors(); ?>
             <p>在普通页面中插入短代码 <code>[xtr_drive]</code> 并发布。访问该页面即可使用网盘，管理员登录后可直接管理。</p>
             <?php if (!Install::ready()) : ?>
-                <div class="notice notice-error inline"><p>数据表未就绪，请检查 64 位 PHP、InnoDB 以及建表权限后重新启用。</p></div>
+                <div class="notice notice-error inline"><p>数据表未就绪，请检查 64 位 PHP、InnoDB 以及建表和修改权限后重新打开本页。</p></div>
             <?php endif; ?>
             <?php if ($error !== '') : ?>
                 <div class="notice notice-error inline"><p><?php echo esc_html(self::explain($error)); ?> 文件传输已停用，不会回退到媒体库。</p></div>
@@ -104,10 +135,33 @@ final class Settings
                         <td>
                             <select id="xtr-drive-language" name="xtr_drive_settings[language]">
                                 <?php foreach ($languages as $value => $label) : ?>
-                                    <option value="<?php echo esc_attr($value); ?>" <?php selected(Core::language(), $value); ?>><?php echo esc_html($label); ?></option>
+                                    <option value="<?php echo esc_attr($value); ?>" <?php selected($current['language'], $value); ?>><?php echo esc_html($label); ?></option>
                                 <?php endforeach; ?>
                             </select>
                             <p class="description">访客可在网盘内切换中文或英文，个人选择优先。</p>
+                        </td>
+                    </tr>
+                    <?php foreach (self::TITLES as $key => $label) : ?>
+                        <tr>
+                            <th scope="row"><label for="xtr-drive-<?php echo esc_attr($key); ?>"><?php echo esc_html($label); ?></label></th>
+                            <td>
+                                <input type="text" class="regular-text" id="xtr-drive-<?php echo esc_attr($key); ?>"
+                                    name="xtr_drive_settings[<?php echo esc_attr($key); ?>]"
+                                    value="<?php echo esc_attr($current[$key]); ?>"
+                                    placeholder="XTR Drive">
+                                <p class="description">显示在对应语言的网盘工具栏中，仅限纯文本。留空时显示 XTR Drive。</p>
+                            </td>
+                        </tr>
+                    <?php endforeach; ?>
+                    <tr>
+                        <th scope="row">游客验证码</th>
+                        <td>
+                            <input type="hidden" name="xtr_drive_settings[captcha]" value="0">
+                            <label>
+                                <input type="checkbox" name="xtr_drive_settings[captcha]" value="1" <?php checked($current['captcha'], '1'); ?>>
+                                游客每次下载、打包或打开预览前需输入图片验证码
+                            </label>
+                            <p class="description">默认开启。已登录的用户无需验证码，原有的文件和目录口令规则不变。</p>
                         </td>
                     </tr>
                 </table>

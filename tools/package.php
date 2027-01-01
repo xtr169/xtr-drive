@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+const RELEASE_VERSION = '1.1.0';
+
 if (PHP_SAPI !== 'cli') {
     exit(1);
 }
@@ -17,6 +19,8 @@ function releaseFiles(string $root): array
         'includes/tree.php',
         'includes/tree-access.php',
         'includes/tree-management.php',
+        'includes/captcha.php',
+        'includes/captcha-image.php',
         'includes/storage.php',
         'includes/storage-uploads.php',
         'includes/storage-transfer.php',
@@ -42,7 +46,7 @@ function releaseFiles(string $root): array
     $plugin = $files['xtr-drive/xtr-drive.php'];
     $headers = [
         'Plugin Name' => 'XTR Drive',
-        'Version' => '1.0.0',
+        'Version' => RELEASE_VERSION,
         'Author' => 'xtr169',
         'License' => 'GPL-2.0-or-later',
     ];
@@ -51,6 +55,9 @@ function releaseFiles(string $root): array
             || trim($matches[1]) !== $expected) {
             throw new RuntimeException("插件头应为 $label: $expected");
         }
+    }
+    if (!str_contains($plugin, "define('XTR_DRIVE_VERSION', '" . RELEASE_VERSION . "');")) {
+        throw new RuntimeException('插件运行版本与发布版本不一致。');
     }
     return $files;
 }
@@ -86,7 +93,7 @@ function packageRelease(bool $build): void
     if (is_link($directory) || (!is_dir($directory) && !mkdir($directory, 0755))) {
         throw new RuntimeException('发布目录不可用。');
     }
-    $output = $directory . DIRECTORY_SEPARATOR . 'xtr-drive-1.0.0.zip';
+    $output = $directory . DIRECTORY_SEPARATOR . 'xtr-drive-' . RELEASE_VERSION . '.zip';
     $temporary = $directory . DIRECTORY_SEPARATOR . '.xtr-drive-' . bin2hex(random_bytes(12)) . '.zip';
     $archive = new ZipArchive();
     if ($archive->open($temporary, ZipArchive::CREATE | ZipArchive::EXCL) !== true) {

@@ -52,6 +52,20 @@ final class Core
         return in_array($language, ['zh', 'en'], true) ? $language : 'auto';
     }
 
+    public static function title(string $language): string
+    {
+        $options = get_option(self::OPTION, []);
+        $title = $options['title_' . $language] ?? '';
+        $title = is_string($title) ? trim($title) : '';
+        return $title === '' ? 'XTR Drive' : $title;
+    }
+
+    public static function captchaEnabled(): bool
+    {
+        $options = get_option(self::OPTION, []);
+        return ($options['captcha'] ?? null) !== '0';
+    }
+
     public static function storageError(?string $path = null): string
     {
         try {

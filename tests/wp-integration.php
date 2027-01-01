@@ -1,9 +1,11 @@
 <?php
 
+use XTRDrive\Captcha;
 use XTRDrive\Core;
 use XTRDrive\DriveError;
 use XTRDrive\Http;
 use XTRDrive\Install;
+use XTRDrive\Transfer;
 use XTRDrive\Tree;
 
 if (PHP_SAPI !== 'cli' || !defined('WP_CLI') || !WP_CLI || !defined('ABSPATH')) {
@@ -12,9 +14,9 @@ if (PHP_SAPI !== 'cli' || !defined('WP_CLI') || !WP_CLI || !defined('ABSPATH')) 
 if (($args ?? []) !== ['xtr-drive-disposable-site'] || wp_get_environment_type() !== 'local' || is_multisite()) {
     WP_CLI::error('仅限专用 local 单站测试环境，并须显式传入 xtr-drive-disposable-site。');
 }
-if (!defined('XTR_DRIVE_VERSION') || XTR_DRIVE_VERSION !== '1.0.0' || !Install::ready()
+if (!defined('XTR_DRIVE_VERSION') || XTR_DRIVE_VERSION !== '1.1.0' || !Install::ready()
     || !current_user_can('manage_options') || !get_current_user_id()) {
-    WP_CLI::error('请先激活 XTR Drive 1.0.0，再用 --user 指定测试管理员。');
+    WP_CLI::error('请先激活 XTR Drive 1.1.0，再用 --user 指定测试管理员。');
 }
 if (headers_sent()) {
     WP_CLI::error('已有输出，无法测试解锁 Cookie；请先排除其他插件或环境输出。');
@@ -52,10 +54,16 @@ $file = static function (int $parent, string $name): array {
     return Tree::createFile($parent, $name, bin2hex(random_bytes(32)), 3, 'image/png', hash('sha256', 'abc'));
 };
 $withoutManagement = static fn(array $caps): array => array_diff_key($caps, ['manage_options' => true]);
+$fixtureOptions = ['title_zh' => '网盘 & 文件', 'language' => 'en'];
+$readOptions = static function () use (&$fixtureOptions): array {
+    return $fixtureOptions;
+};
+$settingsHook = 'pre_option_' . Core::OPTION;
+$linksHook = 'plugin_action_links_' . plugin_basename(XTR_DRIVE_FILE);
 $bufferLevel = ob_get_level();
 ob_start();
 try {
-    foreach (['nodes', 'grants', 'limits', 'garbage', 'uploads'] as $suffix) {
+    foreach (['nodes', 'grants', 'limits', 'garbage', 'uploads', 'captcha'] as $suffix) {
         $source = Core::table($suffix);
         $target = $testPrefix . 'xtr_drive_' . $suffix;
         $check((bool) preg_match('/^[a-zA-Z0-9_]+$/D', $source), '表名不受支持');
@@ -67,12 +75,29 @@ try {
     foreach ($created as $suffix => $target) {
         $check(Core::table($suffix) === $target, '插件表前缀未隔离，停止执行');
     }
+    add_filter($settingsHook, $readOptions);
+    $challenge = static function (string $scope, string|int $ids) use ($call, $wpdb, $created, $check): array {
+        $payload = $call('captcha', compact('scope', 'ids'));
+        $challenge = $payload['challenge'];
+        // Only the isolated temporary table receives a known answer hash. No production bypass.
+        $hash = (new ReflectionMethod(Captcha::class, 'answerHash'))->invoke(null, $challenge, 'AB23');
+        $check($wpdb->update($created['captcha'], ['answer_hash' => $hash],
+            ['token_hash' => hash('sha256', $challenge)]) !== false, '向临时表写入受控挑战摘要');
+        return compact('scope', 'ids', 'challenge') + ['answer' => 'ab23'];
+    };
     $check(Core::admin() && shortcode_exists('xtr_drive'), '管理员与短代码注册');
-    $check(str_contains(do_shortcode('[xtr_drive]'), 'data-xtr-drive'), '短代码挂载');
+    $markup = do_shortcode('[xtr_drive]');
+    $check(str_contains($markup, 'data-xtr-drive') && str_contains($markup, 'data-title-zh="网盘 &amp; 文件"')
+        && str_contains($markup, 'data-title-en="XTR Drive"'), '短代码标题安全转义及独立回退');
+    $check(str_contains(apply_filters($linksHook, [])['settings'] ?? '', 'plugins.php?page=xtr-drive'),
+        '已安装插件行内设置入口');
+    $check(!$call('boot')['captchaRequired'], '管理员免验');
     $rejects('nonce', fn() => Http::dispatch(['op' => 'mkdir', 'name' => 'invalid']));
     add_filter('user_has_cap', $withoutManagement);
     try {
         $check(get_current_user_id() === $adminId && !Core::admin(), '模拟已登录但无管理能力');
+        $check(!$call('boot')['captchaRequired'] && !isset(apply_filters($linksHook, [])['settings']),
+            '普通登录用户免验证码且无插件设置入口');
         $rejects('forbidden', fn() => $call('mkdir', ['name' => 'denied']));
         $rejects('forbidden', fn() => $call('upload_init'));
     } finally {
@@ -99,8 +124,17 @@ try {
         'SELECT password_hash FROM %i WHERE id = %d', $created['nodes'], $top['id']
     ));
     $check(is_string($hash) && $hash !== '' && !str_contains($hash, 'outer'), '数据库不保存口令原文');
+    $zipA = $folder(0, '空目录 A')['id'];
+    $zipB = $folder(0, '空目录 B')['id'];
 
     wp_set_current_user(0);
+    $check($call('boot')['captchaRequired'], '升级前的选项中未配置验证码时默认开启');
+    $fixtureOptions['captcha'] = '0';
+    $check(!$call('boot')['captchaRequired'], '站点显式关闭游客验证');
+    unset($fixtureOptions['captcha']);
+    $download = ['scope' => 'download', 'ids' => $new['id']];
+    $rejects(['locked', 'not_found'], fn() => $call('captcha', $download));
+    $rejects('locked', fn() => $call('captcha', ['scope' => 'zip', 'ids' => $top['id']]));
     $rejects('forbidden', fn() => $call('trash'));
     $rejects('forbidden', fn() => $call('delete', ['id' => $top['id']]));
     $locked = $call('browse', $share);
@@ -125,6 +159,23 @@ try {
     $check($visible['challenge'] === null && $visible['items'] === [$visible['current']]
         && $visible['current']['id'] === $new['id'], '解锁后分享定位同一文件');
     $check(Tree::file($new['id'])['name'] === $new['name'], '下载权限与分享一致');
+    $wrong = $challenge('download', $new['id']);
+    $rejects('captcha_invalid', fn() => $call('captcha_verify', ['answer' => 'AB24'] + $wrong));
+    $rejects('captcha_invalid', fn() => $call('captcha_verify', $wrong));
+    $zipFields = $challenge('zip', "$zipB,$zipA,$zipB");
+    $zipGrant = $call('captcha_verify', ['ids' => "$zipA,$zipB"] + $zipFields)['ticket'];
+    $rejects('captcha_invalid', fn() => $call('captcha_verify', $zipFields));
+    $rejects('captcha_required', fn() => Transfer::zip([$zipA], $zipGrant));
+    $rejects('captcha_required', fn() => Transfer::zip([$zipB, $top['id']], $zipGrant));
+    ob_start();
+    Transfer::zip([$zipB, $zipA], $zipGrant);
+    $zip = ob_get_clean();
+    $check(str_starts_with($zip, "PK\x03\x04") && str_contains($zip, '空目录 A/') && str_contains($zip, '空目录 B/'),
+        '整组 ZIP 一次验证，顺序及重复选择不影响授权');
+    $rejects('captcha_required', fn() => Transfer::zip([$zipA, $zipB], $zipGrant));
+    $grant = $call('captcha_verify', $challenge('download', $new['id']))['ticket'];
+    $rejects('captcha_required', fn() => Transfer::file($old['id'], false, $grant));
+    $pending = $challenge('download', $new['id']);
     $archive = Tree::archive([$top['id'], $new['id'], $top['id']]);
     $paths = array_column($archive, 'path');
     $check(count($paths) === 5 && in_array('档案/第二层/图集/needle-new.png', $paths, true), '打包保留路径，去重重叠选择');
@@ -137,6 +188,14 @@ try {
     $call('move', ['id' => $inner['id'], 'parent' => $top['id']]);
     wp_set_current_user(0);
     $check($call('browse', $share)['challenge']['id'] === $inner['id'], '移动使旧范围凭证失效');
+    $rejects(['locked', 'not_found'], fn() => $call('captcha_verify', $pending));
+    $rejects(['locked', 'not_found'], fn() => Transfer::file($new['id'], false, $grant));
+    $check($wpdb->update($created['captcha'], ['expires_at' => 1],
+        ['token_hash' => hash('sha256', $grant)]) === 1, '模拟传输票据过期');
+    $rejects('captcha_required', fn() => Transfer::file($new['id'], false, $grant));
+    Captcha::cleanup();
+    $check((string) $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM %i WHERE expires_at = 1',
+        $created['captcha'])) === '0', '回收过期验证码记录');
     $call('unlock', ['id' => $inner['id'], 'password' => 'inner']);
     wp_set_current_user($adminId);
     $call('delete', ['id' => $inner['id']]);
@@ -164,10 +223,13 @@ try {
     $check($wpdb->query($wpdb->prepare('UPDATE %i SET expires_at = 1', $created['grants'])) > 0, '模拟凭证到期');
     $check($call('browse', $share)['challenge']['id'] === $top['id'], '过期凭证不能授权');
     $check($wpdb->query($wpdb->prepare('UPDATE %i SET attempts = 100', $created['limits'])) > 0, '模拟已达限速阈值');
+    $rejects('rate_limited', fn() => $call('captcha', ['scope' => 'zip', 'ids' => $zipA]));
+    $rejects('rate_limited', fn() => $call('captcha_verify', $zipFields));
     $rejects('rate_limited', fn() => $call('unlock', ['id' => $top['id'], 'password' => 'changed']));
 } catch (Throwable $exception) {
     $failure = $exception->getMessage();
 } finally {
+    remove_filter($settingsHook, $readOptions);
     $wpdb->prefix = $originalPrefix;
     wp_set_current_user($adminId);
     foreach ($created as $target) {

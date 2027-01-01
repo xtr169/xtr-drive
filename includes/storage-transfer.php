@@ -107,11 +107,12 @@ final class Transfer
         header("Content-Security-Policy: default-src 'none'; object-src 'self'; img-src 'self'; media-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'");
     }
 
-    public static function file(int $id, bool $preview): void
+    public static function file(int $id, bool $preview, string $ticket = ''): void
     {
         $head = ($_SERVER['REQUEST_METHOD'] ?? '') === 'HEAD';
         $range = $_SERVER['HTTP_RANGE'] ?? '';
-        [$row, $stream, $start, $end] = Core::locked(static function () use ($id, $preview, $range, $head) {
+        [$row, $stream, $start, $end] = Core::locked(static function () use ($id, $preview, $range, $head, $ticket) {
+            $grant = Captcha::ticket($preview ? 'preview' : 'download', [$id], $ticket);
             $row = Tree::file($id);
             $size = (int) $row['size_bytes'];
             $stream = Storage::open($row['storage_key'], $size);
@@ -132,6 +133,11 @@ final class Transfer
                 }
                 if (@fseek($stream, $start) !== 0) {
                     throw new DriveError('storage', 503);
+                }
+                if ($grant) {
+                    $etag = '"' . hash('sha256', $id . ':' . $row['storage_key']) . '"';
+                    $grant->begin($head, $range, $start, $etag);
+                    header('ETag: ' . $etag);
                 }
                 if (!$head && !$preview && $start === 0) {
                     Tree::countDownloads([$id]);
@@ -171,11 +177,13 @@ final class Transfer
         }
     }
 
-    public static function zip(array $ids): void
+    public static function zip(array $ids, string $ticket = ''): void
     {
         self::prepare();
-        $zip = Core::locked(static function () use ($ids) {
+        $zip = Core::locked(static function () use ($ids, $ticket) {
+            $grant = Captcha::ticket('zip', $ids, $ticket);
             $zip = new ZipStream(Tree::archive($ids));
+            $grant?->begin();
             Tree::countDownloads($zip->ids());
             return $zip;
         });

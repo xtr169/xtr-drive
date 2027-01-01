@@ -56,7 +56,7 @@ final class Install
         if (!self::ready()) {
             return;
         }
-        foreach ([Tree::class, Uploads::class] as $service) {
+        foreach ([Tree::class, Uploads::class, Captcha::class] as $service) {
             try {
                 $service::cleanup();
             } catch (\Throwable) {
@@ -120,6 +120,13 @@ final class Install
                 attempts bigint(20) unsigned NOT NULL DEFAULT 0,
                 expires_at bigint(20) unsigned NOT NULL DEFAULT 0,
                 PRIMARY KEY  (bucket),
+                KEY expiry (expires_at)",
+            'captcha' => "token_hash char(64) NOT NULL,
+                scope_hash char(64) NOT NULL,
+                answer_hash char(64) NOT NULL DEFAULT '',
+                started_at bigint(20) unsigned NOT NULL DEFAULT 0,
+                expires_at bigint(20) unsigned NOT NULL DEFAULT 0,
+                PRIMARY KEY  (token_hash),
                 KEY expiry (expires_at)",
             'garbage' => "storage_key char(64) NOT NULL,
                 created_at bigint(20) unsigned NOT NULL DEFAULT 0,
